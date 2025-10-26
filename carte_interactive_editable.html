@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Carte interactive éditable</title>
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-sA+e2kGkGmKXg2k9o0Xw2gqv3qV7Gg9h6Gk9jDkP0+M=" crossorigin=""/>
+  <style>
+    html,body,#map { height:100%; margin:0; padding:0; }
+    body{ font-family: Arial, Helvetica, sans-serif; }
+    .app { display:flex; height:100vh; }
+    #map { flex:1; }
+    .sidebar { width:360px; max-width:40%; background:#fff; box-shadow:0 0 12px rgba(0,0,0,0.15); padding:12px; overflow:auto; }
+    .form-row{ margin-bottom:8px; }
+    label{ display:block; font-weight:600; margin-bottom:4px; }
+    input[type=text], input[type=file], textarea, select { width:100%; box-sizing:border-box; padding:6px; }
+    .marker-list{ margin-top:12px; }
+    .marker-item{ border:1px solid #eee; padding:8px; margin-bottom:8px; border-radius:6px; display:flex; gap:8px; align-items:center; }
+    .swatch{ width:28px; height:28px; border-radius:50%; flex:0 0 28px; border:1px solid #aaa; }
+    .thumb{ width:40px; height:28px; object-fit:cover; border-radius:4px; }
+    button{ padding:8px 10px; margin-right:6px; }
+    .small{ font-size:13px; padding:6px 8px; }
+    .hint{ font-size:13px; color:#666; }
+    .controls{ margin-top:10px; }
+    .top-actions{ display:flex; gap:8px; flex-wrap:wrap; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div class="sidebar">
+      <h2>Carte interactive - Éditable</h2>
+      <p class="hint">Ajouter / modifier / supprimer des pastilles (marqueurs). Chaque pastille peut avoir un nom, une couleur et une image. Les données sont sauvegardées localement et peuvent être exportées/importées en JSON.</p>
+
+      <div id="form">
+        <div class="form-row">
+          <label>Nom</label>
+          <input id="name" type="text" placeholder="Nom du lieu" />
+        </div>
+        <div class="form-row">
+          <label>Couleur (hex)</label>
+          <input id="color" type="text" value="#FF0000" />
+        </div>
+        <div class="form-row">
+          <label>Image (URL ou upload)</label>
+          <input id="imgurl" type="text" placeholder="https://... (laisser vide si upload)" />
+          <input id="imgfile" type="file" accept="image/*" />
+        </div>
+        <div class="form-row">
+          <label>Coordonnées (lat,long) — laissez vide pour placer en cliquant sur la carte</label>
+          <input id="coords" type="text" placeholder="ex: 48.8566,2.3522" />
+        </div>
+
+        <div class="controls top-actions">
+          <button id="addBtn" class="small">Ajouter</button>
+          <button id="clearBtn" class="small">Tout supprimer</button>
+          <button id="exportBtn" class="small">Exporter JSON</button>
+          <button id="importBtn" class="small">Importer JSON</button>
+          <input id="importFile" type="file" accept="application/json" style="display:none" />
+        </div>
+
+        <p class="hint">Astuce : cliquez sur la carte pour ajouter un marqueur à l'emplacement choisi (si les coordonnées sont vides).</p>
+
+        <div class="marker-list" id="markerList"></div>
+      </div>
+
+    </div>
+    <div id="map"></div>
+  </div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-o9N1j8g+Y3sKk4a8r6iP0Ykz9l6p3drg8s+7Z6bM6Xo=" crossorigin=""></script>
+  <script>
+    // === Configuration initiale ===
+    const STORAGE_KEY = 'carte_editable_data_v1';
+
+    // === Utilitaires ===
+    function uid(){ return Date.now().toString(36) + Math.random().toString(36).slice(2,8); }
+
+    // Crée une icône circulaire colorée avec option d'image
+    function createIcon(color, imgData){
+      const size = 44;
+      const div = document.createElement('div');
+      div.style.width = size + 'px';
+      div.style.height = size + 'px';
+      div.style.borderRadius = '50%';
+      div.style.border = '3px solid white';
+      div.style.boxSizing = 'border-box';
+      div.style.display = 'flex';
+      div.style.alignItems = 'center';
+      div.style.justifyContent = 'center';
+      div.style.overflow = 'hidden';
+      div.style.background = color || '#ff0000';
+      if(imgData){
+        const img = document.createElement('img');
+        img.src = imgData;
+        img.style.width = '100%';
+        img.style.height = '100%';
+        img.style.objectFit = 'cover';
+        div.appendChild(img);
+      }
+      return L.divIcon({ html: div.outerHTML, className: '', iconSize:[size,size], iconAnchor:[size/2,size/2] });
+    }
+
+    // === Carte ===
+    const map = L.map('map').setView([48.8566, 2.3522], 13);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(map);
+
+    // stockage des marqueurs en mémoire
+    let markersData = [];
+    let markersLayer = {};
+
+    function loadFromStorage(){
+      try{
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if(raw) markersData = JSON.parse(raw);
+      }catch(e){ console.error('Erreur lecture storage', e); }
+    }
+    function saveToStorage(){ localStorage.setItem(STORAGE_KEY, JSON.stringify(markersData)); }
+
+    function renderList(){
+      const list = document.getElementById('markerList');
+      list.innerHTML = '';
+      markersData.forEach(item => {
+        const el = document.createElement('div'); el.className='marker-item';
+        const sw = document.createElement('div'); sw.className='swatch'; sw.style.background = item.color || '#999';
+        const info = document.createElement('div'); info.style.flex='1';
+        const title = document.createElement('div'); title.textContent = item.name || 'Sans nom';
+        const coords = document.createElement('div'); coords.className='hint'; coords.textContent = (item.lat && item.lng) ? (item.lat.toFixed(6)+', '+item.lng.toFixed(6)) : '';
+        info.appendChild(title); info.appendChild(coords);
+        const thumb = document.createElement('img'); thumb.className='thumb'; thumb.src = item.image || '';
+        thumb.onerror = () => { thumb.style.display='none'; }
+        // actions
+        const btns = document.createElement('div'); btns.style.display='flex'; btns.style.flexDirection='column'; btns.style.gap='6px';
+        const edit = document.createElement('button'); edit.textContent='Éditer'; edit.className='small';
+        const del = document.createElement('button'); del.textContent='Supprimer'; del.className='small';
+        const focus = document.createElement('button'); focus.textContent='Centrer'; focus.className='small';
+        edit.onclick = ()=> openEditor(item.id);
+        del.onclick = ()=> { if(confirm('Supprimer ce marqueur ?')) removeMarker(item.id); };
+        focus.onclick = ()=> { if(item.lat && item.lng) map.setView([item.lat,item.lng],16); }
+        btns.appendChild(edit); btns.appendChild(focus); btns.appendChild(del);
+        el.appendChild(sw); el.appendChild(info); el.appendChild(thumb); el.appendChild(btns);
+        list.appendChild(el);
+      });
+    }
+
+    function addMarkerData(data, save=true){
+      if(!data.id) data.id = uid();
+      markersData.push(data);
+      renderMarker(data);
+      if(save){ saveToStorage(); renderList(); }
+    }
+
+    function renderMarker(data){
+      // retire si existe
+      if(markersLayer[data.id]){ map.removeLayer(markersLayer[data.id]); }
+      const icon = createIcon(data.color, data.image);
+      const m = L.marker([data.lat, data.lng], { icon, draggable:true }).addTo(map);
+      m.bindPopup(`<strong>${escapeHtml(data.name||'Sans nom')}</strong>`);
+      m.on('dragend', function(e){
+        const p = e.target.getLatLng();
+        const d = markersData.find(x=>x.id===data.id);
+        if(d){ d.lat = p.lat; d.lng = p.lng; saveToStorage(); renderList(); }
+      });
+      m.on('click', ()=>{
+        // ouverture d'éditeur rapide
+        openEditor(data.id);
+      });
+      markersLayer[data.id] = m;
+    }
+
+    function escapeHtml(s){ return (s||'').replace(/[&<>"']/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;"}[c]; }); }
+
+    function removeMarker(id){
+      markersData = markersData.filter(m=>m.id!==id);
+      if(markersLayer[id]){ map.removeLayer(markersLayer[id]); delete markersLayer[id]; }
+      saveToStorage(); renderList();
+    }
+
+    function openEditor(id){
+      const d = markersData.find(x=>x.id===id);
+      if(!d) return alert('Marqueur introuvable');
+      // remplir le formulaire
+      document.getElementById('name').value = d.name||'';
+      document.getElementById('color').value = d.color||'#ff0000';
+      document.getElementById('imgurl').value = d.image||'';
+      document.getElementById('coords').value = (d.lat && d.lng) ? (d.lat+','+d.lng) : '';
+      // changer le bouton Ajouter en Sauvegarder
+      const addBtn = document.getElementById('addBtn');
+      addBtn.textContent = 'Sauvegarder';
+      addBtn.onclick = function(){
+        d.name = document.getElementById('name').value;
+        d.color = document.getElementById('color').value || '#888';
+        d.image = document.getElementById('imgurl').value || d.image || '';
+        const coords = document.getElementById('coords').value.trim();
+        if(coords){ const [lat,lng] = coords.split(',').map(v=>parseFloat(v.trim())); if(!isNaN(lat) && !isNaN(lng)){ d.lat=lat; d.lng=lng; }
+        }
+        saveToStorage(); refreshAll();
+        addBtn.textContent = 'Ajouter';
+        addBtn.onclick = addBtnHandler;
+      };
+    }
+
+    function refreshAll(){
+      // enlève tous les markers et les recrée
+      Object.keys(markersLayer).forEach(k=>{ map.removeLayer(markersLayer[k]); delete markersLayer[k]; });
+      markersData.forEach(d=>{ renderMarker(d); });
+      renderList();
+    }
+
+    // Gestion de l'ajout
+    const addBtnHandler = function(){
+      const name = document.getElementById('name').value.trim();
+      const color = document.getElementById('color').value.trim() || '#ff0000';
+      const imgurl = document.getElementById('imgurl').value.trim();
+      const coords = document.getElementById('coords').value.trim();
+      let lat=null,lng=null;
+      if(coords){ const parts = coords.split(',').map(p=>parseFloat(p.trim())); if(parts.length>=2 && !isNaN(parts[0]) && !isNaN(parts[1])){ lat=parts[0]; lng=parts[1]; } }
+      if(lat===null || lng===null){ alert('Pour ajouter sans cliquer sur la carte, fournissez des coordonnées lat,lng ou cliquez sur la carte après avoir cliqué OK.'); return; }
+      const data = { id: uid(), name, color, image: imgurl||'', lat, lng };
+      addMarkerData(data);
+      // reset fields
+      document.getElementById('name').value=''; document.getElementById('imgurl').value=''; document.getElementById('coords').value='';
+    };
+
+    document.getElementById('addBtn').onclick = addBtnHandler;
+
+    // Ajouter en cliquant sur la carte — pop-up pour récupérer détails
+    map.on('click', function(e){
+      const name = prompt('Nom du marqueur (laisser vide pour "Sans nom")');
+      if(name===null) return; // annulé
+      const color = prompt('Couleur hex (ex: #ff0000)', document.getElementById('color').value||'#ff0000');
+      let image = prompt('URL image (laisser vide si aucune)');
+      if(image===null) image='';
+      const data = { id: uid(), name: name||'Sans nom', color: color||'#ff0000', image: image||'', lat: e.latlng.lat, lng: e.latlng.lng };
+      addMarkerData(data);
+    });
+
+    // Drag & drop upload image -> convert to base64
+    document.getElementById('imgfile').addEventListener('change', function(e){
+      const f = e.target.files[0]; if(!f) return;
+      const reader = new FileReader();
+      reader.onload = function(ev){ document.getElementById('imgurl').value = ev.target.result; };
+      reader.readAsDataURL(f);
+    });
+
+    // Clear all
+    document.getElementById('clearBtn').onclick = function(){ if(confirm('Supprimer tous les marqueurs ?')){ markersData = []; saveToStorage(); refreshAll(); } };
+
+    // Export JSON
+    document.getElementById('exportBtn').onclick = function(){
+      const dataStr = JSON.stringify(markersData, null, 2);
+      const blob = new Blob([dataStr], {type:'application/json'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a'); a.href=url; a.download='carte-marqueurs.json'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
+    };
+
+    // Import JSON
+    document.getElementById('importBtn').onclick = ()=> document.getElementById('importFile').click();
+    document.getElementById('importFile').addEventListener('change', function(e){
+      const f = e.target.files[0]; if(!f) return;
+      const r = new FileReader(); r.onload = function(ev){
+        try{
+          const arr = JSON.parse(ev.target.result);
+          if(Array.isArray(arr)){
+            // remplacer ou fusionner ? on remplace
+            markersData = arr.map(x=>({ id: x.id||uid(), name:x.name||'', color:x.color||'#ff0000', image:x.image||'', lat:parseFloat(x.lat), lng:parseFloat(x.lng) }));
+            saveToStorage(); refreshAll();
+            alert('Importation réussie ('+markersData.length+' marqueurs)');
+          } else alert('Fichier JSON invalide : attendu un tableau d’objets');
+        }catch(err){ alert('Erreur JSON : '+err.message); }
+      };
+      r.readAsText(f);
+    });
+
+    // Chargement initial
+    loadFromStorage();
+    if(!markersData || !Array.isArray(markersData)) markersData = [];
+    // exemples (décommenter si vous voulez des marqueurs par défaut)
+    // markersData.push({ id:uid(), name:'Exemple 1', color:'#1e90ff', image:'', lat:48.85837, lng:2.294481 });
+    refreshAll();
+
+    // Petit helper : si l'utilisateur veut modifier le formulaire rapidement en JS
+    window.__carte_editable = { markersData, refreshAll, saveToStorage, STORAGE_KEY };
+
+    // Fin du script
+  </script>
+</body>
+</html>
